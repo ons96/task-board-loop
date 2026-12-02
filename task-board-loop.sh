@@ -623,10 +623,14 @@ claimable_issue() {
       index($blocked) == null and index($progress) == null and
       index("retry-exhausted") == null and
       all(.[]; (startswith("locked-by:") | not) and
-        # blocked-by:user|infra are real dependencies (console access, infra work).
-        # blocked-by:worker|unverified are attempt history from past loop runs, so
-        # they must not freeze an issue forever (59 of 74 new issues carried worker).
-        ((startswith("blocked-by:user") or startswith("blocked-by:infra")) | not) and
+        # Every blocked-by: prefix blocks, except attempt history. worker and
+        # unverified are written by past loop runs, so they must not freeze an
+        # issue forever. The old user|infra-only filter let machine (3),
+        # gateway-cutover (1) and upstream-house (1) issues be claimed while
+        # their own labels said blocked, then fail into retry-exhausted (#1127).
+        (if startswith("blocked-by:") then
+           (ltrimstr("blocked-by:") | (. == "worker" or . == "unverified"))
+         else true end) and
         (if startswith("recovery-after:") then
           (ltrimstr("recovery-after:") | tonumber? // ($now + 1)) <= $now
          else true end)))
@@ -859,6 +863,31 @@ if [ "$SELF_TEST" = "1" ]; then
   [ -z "$(printf '14 project:task-board-loop cross-device tomorrow\n' | pick_claimable 500)" ] && echo "ok: malformed recovery gate skipped at list time" || { echo "FAIL: malformed recovery gate claimed"; fails=$((fails+1)); }
   [ "$(printf '15 project:task-board-loop cross-device 400,500\n' | pick_claimable 500)" = "15" ] && echo "ok: all-expired gates claimable" || { echo "FAIL: all-expired gates claim"; fails=$((fails+1)); }
   [ -z "$(printf '16 project:task-board-loop cross-device 400,501\n' | pick_claimable 500)" ] && echo "ok: one future gate among many blocks claim" || { echo "FAIL: mixed gates claim"; fails=$((fails+1)); }
+  # #1127: claimable_issue must honour every blocked-by: prefix. Only attempt
+  # history (worker, unverified) stays claimable.
+  if command -v jq >/dev/null 2>&1; then
+    cb_check() { # cb_check claimable|blocked '{"name":"label"}' description
+      local extra="${2:-}" body got
+      body='{"state":"OPEN","labels":[{"name":"status:new"}'
+      [ -z "$extra" ] || body="$body,$extra"
+      body="$body]}"
+      if claimable_issue "$body" 500; then got=claimable; else got=blocked; fi
+      if [ "$got" = "$1" ]; then echo "ok: blocked-by filter $3"
+      else echo "FAIL: blocked-by filter $3 (got $got)"; fails=$((fails+1)); fi
+    }
+    cb_check blocked '{"name":"blocked-by:machine"}' "blocks blocked-by:machine (#1127)"
+    cb_check blocked '{"name":"blocked-by:gateway-cutover"}' "blocks blocked-by:gateway-cutover"
+    cb_check blocked '{"name":"blocked-by:upstream-house"}' "blocks blocked-by:upstream-house"
+    cb_check blocked '{"name":"blocked-by:user"}' "blocks blocked-by:user"
+    cb_check claimable '{"name":"blocked-by:unverified"}' "allows blocked-by:unverified"
+    cb_check claimable '{"name":"blocked-by:worker"}' "allows blocked-by:worker"
+    cb_check claimable '' "allows an unblocked issue"
+    cb_check blocked '{"name":"status:blocked"}' "blocks status:blocked"
+    cb_check blocked '{"name":"locked-by:local-host"}' "blocks locked-by:*"
+    unset -f cb_check
+  else
+    echo "FAIL: jq missing, blocked-by filter untested"; fails=$((fails+1))
+  fi
   check "no gates is expired" gates_expired "" 500
   check "gate at exactly now is expired" gates_expired "500" 500
   check_not "gate after now is active" gates_expired "501" 500
