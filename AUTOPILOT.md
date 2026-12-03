@@ -25,7 +25,8 @@ raw brief -> /autopilot (command) -> autopilot (skill)
                                    30min timeout, 2 retries, watchdog)
                                                 |
                                                 v
-                                  draft PR + label flips to status:done
+                                  draft PR + issue goes status:blocked
+                                  (pending merge; status:done needs a merged PR)
 ```
 
 `/autopilot` is intentionally separate from the build loop. Intake is cheap

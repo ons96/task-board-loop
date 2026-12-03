@@ -16,7 +16,9 @@ the preferred general-purpose worker because its runners have more CPU/RAM.
 
 - `status:new`: eligible queue item.
 - `status:in_progress` + `locked-by:*`: one worker owns it.
-- `status:done`: verified work and a PR/commit reference exist.
+- `status:done`: verified work **and it is merged**. An open or draft PR is not
+  done: the runner sets `status:blocked` and names the branch instead. Opening a
+  PR is a step, not the finish line.
 - `status:blocked`: the current attempt cannot safely continue; the comment
   must name the reason and whether a retry is appropriate.
 - `status:needs-user`: human action is required; workers must not retry it.
