@@ -73,8 +73,12 @@ Notes:
 3. Creates git worktree `../worktrees/wt-N` on branch `work/N`
 4. Runs local resilient OpenCode wrapper when installed, otherwise `opencode /work N` (30 min timeout, 2 retries)
 5. PR via `gh`, comment on issue with result
-6. Marks `status:done` on success; on failure `status:blocked` — except allowlisted
-   transient `blocked_reason` classes, which get one bounded recovery requeue back to
+6. Marks `status:done` only when the work is merged: if the pushed branch has a PR
+   that is open or still a draft, the issue goes to `status:blocked` with a comment
+   naming the branch and saying to merge first (a pushed branch is not landed work —
+   `ALLOW_UNMERGED_DONE=1` restores the old behaviour for queues where opening a PR
+   *is* the deliverable). On failure `status:blocked` — except allowlisted transient
+   `blocked_reason` classes, which get one bounded recovery requeue back to
    `status:new` behind a `recovery-after:<epoch>` cooldown gate
 7. Loops
 
@@ -88,7 +92,8 @@ Worktrees live on each device separately, so no branch collision.
 
 - `status:new` - work queue (issues must have this + no assignee + no `locked-by:*`)
 - `status:in_progress` - locked (auto-added on claim)
-- `status:done` - completed (auto-added on success)
+- `status:done` - completed and merged (auto-added on success; an unmerged PR
+  blocks this, see step 6)
 - `status:blocked` - attempt cannot safely continue (auto-added on failure);
   carries one `blocked_reason:<value>` label and one `attempts:<n>` label
 

@@ -806,6 +806,36 @@ verify_work() {
   return 0
 }
 
+# project_repo_slug WORKTREE -> owner/repo of the project the worktree belongs to.
+# The work branch is pushed there; the task-board repo is only the queue.
+project_repo_slug() {
+  local wt="$1" url slug
+  url="$(git -C "$wt" remote get-url origin 2>/dev/null)" || return 1
+  [ -n "$url" ] || return 1
+  url="${url%.git}"
+  # POSIX sed has no lazy quantifiers, so strip the suffix first and match plainly.
+  slug="$(printf '%s' "$url" | sed -E 's#^.*github\.com[:/]([^/]+/[^/]+)$#\1#')"
+  [ "$slug" != "$url" ] || return 1
+  printf '%s' "$slug"
+}
+
+# pr_merge_state REPO BRANCH -> none|open|merged|unknown
+#
+# A pushed branch is not landed work. The loop used to mark an issue status:done
+# as soon as the agent opened a PR, which is how seven issues read COMPLETED
+# while every one of their PRs was still an unmerged draft. Anything that is not
+# provably merged stays out of status:done.
+pr_merge_state() {
+  local repo="$1" branch="$2" raw
+  raw="$(gh pr list -R "$repo" --head "$branch" --state all --limit 5 \
+    --json number,state,isDraft,mergedAt 2>/dev/null)" || { echo unknown; return 0; }
+  [ -n "$raw" ] || { echo unknown; return 0; }
+  printf '%s' "$raw" | jq -r '
+    if length == 0 then "none"
+    elif any(.[]; .mergedAt != null) then "merged"
+    else "open" end' 2>/dev/null || echo unknown
+}
+
 # error_log_tail LOG [LINES] -> last model error lines for diagnosis (#904).
 # Prefers error-pattern lines (error/fail/5xx/timeout/...), falls back to the
 # raw tail, and never returns empty so failure logs and diagnosis comments
@@ -993,6 +1023,20 @@ if [ "$SELF_TEST" = "1" ]; then
   gh() {
     # offline gh shim: label create succeeds; issue view/edit/comment mutate state files
     if [ "${1:-}" = label ]; then return 0; fi
+    if [ "${1:-}" = pr ]; then
+      # pr list state comes from $ghdir/pr-<branch>.json fixtures
+      local pbranch="" pf
+      shift 2
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --head) pbranch="$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      pf="$ghdir/pr-$pbranch.json"
+      if [ -f "$pf" ]; then cat "$pf"; else echo '[]'; fi
+      return 0
+    fi
     [ "${1:-}" = issue ] || return 1
     local verb="$2" n="" filter="" body="" l f
     local -a adds=() removes=()
@@ -1035,6 +1079,22 @@ if [ "$SELF_TEST" = "1" ]; then
   ghmock_count() { jq --arg p "$2" '[.labels[] | select(.name | startswith($p))] | length' "$ghdir/issue-$1.json"; }
   ghmock_gate() { jq -r --arg p 'recovery-after:' 'first(.labels[].name | select(startswith($p)) | ltrimstr($p)) // ""' "$ghdir/issue-$1.json"; }
   ghmock_state() { cat "$ghdir/issue-$1.json"; }
+  # Landing gate: a pushed branch with an unmerged PR is never status:done.
+  printf '[]' > "$ghdir/pr-none.json"
+  printf '[{"number":1,"state":"OPEN","isDraft":true,"mergedAt":null}]' > "$ghdir/pr-open.json"
+  printf '[{"number":2,"state":"MERGED","isDraft":false,"mergedAt":"2026-12-01T00:00:00Z"}]' > "$ghdir/pr-merged.json"
+  printf 'not json' > "$ghdir/pr-broken.json"
+  check "no PR reads as none" test "$(pr_merge_state x/y none)" = none
+  check "draft PR reads as open" test "$(pr_merge_state x/y open)" = open
+  check "merged PR reads as merged" test "$(pr_merge_state x/y merged)" = merged
+  check "unreadable PR state fails closed" test "$(pr_merge_state x/y broken)" = unknown
+  slugdir="$(mktemp -d /tmp/slugtest.XXXXXX)"
+  git -C "$slugdir" init -q
+  git -C "$slugdir" remote add origin git@github.com:ons96/LLM-API-Key-Proxy.git
+  check "project slug parses ssh remote" test "$(project_repo_slug "$slugdir")" = "ons96/LLM-API-Key-Proxy"
+  git -C "$slugdir" remote set-url origin https://github.com/ons96/other-repo.git
+  check "project slug parses https remote" test "$(project_repo_slug "$slugdir")" = "ons96/other-repo"
+  rm -rf "$slugdir"
   # A: transient failure -> one bounded recovery requeue behind a cooldown gate
   ghmock_seed 201 "status:in_progress" "$LOCK_LABEL"
   check "issue_attempts reads 0 on fresh claim" test "$(issue_attempts 201)" = 0
@@ -1778,7 +1838,28 @@ do_issue() {
         BLOCKED=$((BLOCKED+1))
         return 0
       fi
-      comment "$n" "task-board-loop: completed on attempt $((retry+1)) (model=$model, verified: log $(wc -c < "$logf")B + pushed branch \`$branch\`)"
+      # Do not call a pushed branch "done": if a PR exists and is not merged,
+      # the work is still waiting on a human. Record that instead of status:done.
+      local proj_repo="" merge_state="none"
+      if [ "${ALLOW_UNMERGED_DONE:-0}" != "1" ]; then
+        proj_repo="$(project_repo_slug "$wt" || true)"
+        if [ -n "$proj_repo" ]; then
+          merge_state="$(pr_merge_state "$proj_repo" "$branch")"
+        fi
+        if [ "$merge_state" = "open" ]; then
+          heartbeat "PR for #$n is open but not merged; leaving it for review"
+          comment "$n" "task-board-loop: work is on branch \`$branch\` (\`$proj_repo\`) with a PR that is not merged. Not marking status:done: merge the PR, then close this issue. Set ALLOW_UNMERGED_DONE=1 only for a queue where opening a PR is the deliverable."
+          if owns_claim "$n"; then unclaim "$n" "$BLOCKED_LABEL"; fi
+          cleanup_worktree "$wt"
+          stop_heartbeat_poster "$n"
+          trap - RETURN
+          BLOCKED=$((BLOCKED+1))
+          return 0
+        fi
+      fi
+      local merged_note=""
+      [ "$merge_state" = "merged" ] && merged_note=", PR merged"
+      comment "$n" "task-board-loop: completed on attempt $((retry+1)) (model=$model, verified: log $(wc -c < "$logf")B + pushed branch \`$branch\`$merged_note)"
       clear_issue_recovery "$n"
       unclaim "$n" "$DONE_LABEL"
       cleanup_worktree "$wt"
