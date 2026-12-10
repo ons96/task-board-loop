@@ -54,3 +54,11 @@ once the issue completes.
 3. Run relevant tests and a secret scan.
 4. Never push directly to `main`, force-push, expose secrets, or mark work done
    without a real diff/commit and verification evidence.
+
+<!-- workspace-pointer -->
+## Workspace policy (read before acting)
+
+The autonomy default - act when the work is safe, recommended, reversible and
+will not break anything - and the irreversible-change policy both live in
+`~/CodingProjects/AGENTS.md`. They apply in this repo too. A rule stated below
+overrides them only where it is more restrictive.
