@@ -1391,6 +1391,21 @@ LOOP_PID_FILE="${LOOP_PID_FILE:-/tmp/task-board-loop.pid}"
 printf '%s\n' "$$" > "$LOOP_PID_FILE"
 cleanup_pid() { [ "$(cat "$LOOP_PID_FILE" 2>/dev/null || true)" != "$$" ] || rm -f "$LOOP_PID_FILE"; }
 trap cleanup_pid EXIT
+
+# Session ledger (AUDIT_2026-12-09 M-C): one row per finished issue so "how
+# many runs produced an artifact" has a denominator. Best-effort by design:
+# a missing or broken ledger never fails an issue.
+log_session() {
+  local outcome="${1:-blocked}" issue="${2:-}" artifact="${3:-NONE}"
+  local bin="${LOG_SESSION_BIN:-$HOME/CodingProjects/scripts/log-session.sh}"
+  [ -x "$bin" ] || return 0
+  local -a args=(--harness task-board-loop --repo "${TASK_BOARD_REPO##*/}"
+                 --outcome "$outcome" --artifact "$artifact")
+  [ -n "$issue" ] && args+=(--issue "$issue")
+  "$bin" "${args[@]}" >/dev/null 2>&1 || true
+  return 0
+}
+
 heartbeat() {
   date -u +%Y-%m-%dT%H:%M:%SZ > "$HEARTBEAT_FILE"
   echo "[$(date +%H:%M:%S)] $*" >&2
@@ -1853,6 +1868,7 @@ do_issue() {
           cleanup_worktree "$wt"
           stop_heartbeat_poster "$n"
           trap - RETURN
+          log_session blocked "$n" "pr-open:$branch"
           BLOCKED=$((BLOCKED+1))
           return 0
         fi
@@ -1862,6 +1878,7 @@ do_issue() {
       comment "$n" "task-board-loop: completed on attempt $((retry+1)) (model=$model, verified: log $(wc -c < "$logf")B + pushed branch \`$branch\`$merged_note)"
       clear_issue_recovery "$n"
       unclaim "$n" "$DONE_LABEL"
+      log_session done "$n" "branch=$branch"
       cleanup_worktree "$wt"
       stop_heartbeat_poster "$n"
       trap - RETURN
@@ -1906,6 +1923,7 @@ do_issue() {
   [ "$recovery" = requeue ] && [ "$metadata_ok" = 1 ] || cleanup_worktree "$wt"
   stop_heartbeat_poster "$n"
   trap - RETURN
+  log_session blocked "$n" "$reason"
   FAILED=$((FAILED+1))
   return 1
 }
