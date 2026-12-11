@@ -1,0 +1,12 @@
+[Unit]
+Description=tb-mini single-shot mini-swe-agent worker (VPS-155)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/CodingProjects/task-board-loop
+ExecStart=%h/CodingProjects/task-board-loop/tb-mini.sh run-now
+# 952MB box: cap the agent so it cannot take out sshd/tailscaled
+MemoryMax=600M
+Nice=10
+TimeoutStartSec=1900

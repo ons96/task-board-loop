@@ -327,6 +327,18 @@ elif [ -x "$DEFAULT_OPENCODE_BIN" ]; then
 else
   OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
 fi
+# HARNESS=opencode (default) or mini (mini-swe-agent, ~320MB vs ~800MB RSS).
+# mini exists for low-RAM boxes (VPS-155: 2 cores / 952MB) where opencode will
+# not fit. Chain advance, claim, worktree and PR machinery are harness-agnostic;
+# only the per-attempt command differs. See docs/specs/parallel-harnesses.md.
+HARNESS="${HARNESS:-opencode}"
+MINI_BIN="${MINI_BIN:-$HOME/.local/bin/mini}"
+# Chain ids are "<provider>/<model>"; mini's litellm client wants "openai/<model>"
+# when pointed at an OpenAI-compatible gateway (new-api :3000). Everything after
+# the last slash is kept, so a mini chain file holds gateway-visible ids.
+MINI_MODEL_PREFIX="${MINI_MODEL_PREFIX:-openai/}"
+MINI_MAX_TURNS="${MINI_MAX_TURNS:-0}"
+
 # Loop agents must not reach production hosts or system Python (#949 incident:
 # agent SSHed to VPS-40, edited live .env, ran pip --break-system-packages).
 # opencode merges this over the user config; later bash rules win over "*".
@@ -682,6 +694,38 @@ run_opencode() {
   "${CMD[@]}"
 }
 
+# build_mini_cmd MODEL PROMPT -> fills CMD for mini-swe-agent. mini takes the
+# task on argv, needs stdin closed (no TTY wizard, no confirm prompt) and needs
+# the task to demand a bash call or it loops on RepeatedFormatError.
+build_mini_cmd() {
+  local mem_mb="${OPENCODE_MEMORY_MAX_MB:-1024}"
+  local model="${MINI_MODEL_PREFIX}${1##*/}"
+  CMD=(timeout "$OPENCODE_TIMEOUT" nice -n "$OPENCODE_NICE")
+  if command -v ionice >/dev/null 2>&1; then
+    CMD+=(ionice -c "$OPENCODE_IONICE")
+  fi
+  CMD+=("$MINI_BIN" -m "$model" -t "$2" -y -l "$MINI_MAX_TURNS" --exit-immediately)
+  # mini's own wrapper (mini-run.py) does RSS accounting on the VPS; the loop
+  # only needs the exit code, so no systemd scope here unless asked for.
+  if [ -n "$mem_mb" ] && [ "$mem_mb" != "0" ] && command -v systemd-run >/dev/null 2>&1; then
+    CMD=(systemd-run --user --scope --quiet -p "MemoryMax=${mem_mb}M" -- "${CMD[@]}")
+  fi
+}
+
+run_mini() {
+  build_mini_cmd "$1" "$2"
+  "${CMD[@]}" < /dev/null
+}
+
+# harness-agnostic entry point used by the per-issue loop
+run_agent() {
+  if [ "$HARNESS" = "mini" ]; then
+    run_mini "$1" "$2"
+  else
+    run_opencode "$1" "$2"
+  fi
+}
+
 # build_work_prompt N META -> the /work prompt for one issue.
 # #927: partial completion is required behavior, not an abort. The runner also
 # preserves a status:blocked decision instead of overwriting it with done.
@@ -702,6 +746,21 @@ SKIP-BLOCKED-STEPS (mandatory for this run):
 - Do not abort the whole issue at the first blocker and do not stop to wait for a human.
 - At the end, if any required step was skipped, comment "SKIP-BLOCKED: <exact input needed>" and mark the issue status:blocked (remove status:in_progress and locked-by:*). Never mark done for skipped work.
 - If every acceptance criterion is satisfied, leave the issue in_progress; the runner verifies and closes it.
+EOF
+}
+
+# build_mini_prompt PROMPT -> mini has no /work command and no edit tool, so the
+# request is restated as plain shell instructions. ponytail: same body, one
+# header; mini is only for small issues, not multi-file refactors.
+build_mini_prompt() {
+  cat <<EOF
+You are a coding agent working inside a git worktree. Use bash commands to
+read, edit and test files (python3/sed/git/gh are available); there is no
+editor tool. Commit your work on the current branch and push it. Do not stop to
+ask questions. Finish by printing exactly: COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+
+Work request (the /work command is not available here; do what it describes):
+$1
 EOF
 }
 
@@ -1359,7 +1418,11 @@ fi
 
 [ -d "$REPO/.git" ] || { echo "warning: launch cwd not a git repo: $REPO (per-issue resolution will be used)" >&2; }
 command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 1; }
-command -v "$OPENCODE_BIN" >/dev/null || { echo "opencode not on PATH" >&2; exit 1; }
+if [ "$HARNESS" = "mini" ]; then
+  command -v "$MINI_BIN" >/dev/null || { echo "mini-swe-agent not installed: $MINI_BIN" >&2; exit 1; }
+else
+  command -v "$OPENCODE_BIN" >/dev/null || { echo "opencode not on PATH" >&2; exit 1; }
+fi
 
 cd "$REPO"
 REPO_PARENT="$(dirname "$REPO")"
@@ -1790,6 +1853,7 @@ do_issue() {
       issue_meta="$(gh issue view "$n" -R "$TASK_BOARD_REPO" --json title,body,labels,number --jq '{n:.number,t:.title,b:.body,labs:[.labels[].name]}' 2>/dev/null)"
       local prompt
       prompt="$(build_work_prompt "$n" "$issue_meta")"
+      [ "$HARNESS" = "mini" ] && prompt="$(build_mini_prompt "$prompt")"
       if ! probe_gateway_model "$model"; then
         heartbeat "model $model dead (gateway probe fail), skipping to next"
         printf '\n[task-board-loop] probe failed: model=%s http=%s body=%s\n' \
@@ -1797,7 +1861,7 @@ do_issue() {
         result=1
       else
         set +e
-        run_opencode "$model" "$prompt" 2>&1 | tee -a "$logf"
+        run_agent "$model" "$prompt" 2>&1 | tee -a "$logf"
         result=${PIPESTATUS[0]}
         set -e
       fi
