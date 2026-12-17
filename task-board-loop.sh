@@ -313,6 +313,13 @@ fi
 # --- env ---
 REPO="${REPO:-$PWD}"
 HEARTBEAT_FILE="${HEARTBEAT_FILE:-/tmp/agent-loop.heartbeat}"
+# #851: state file lets the watchdog tell a paused loop from a stuck one.
+HEARTBEAT_STATE_FILE="${HEARTBEAT_STATE_FILE:-${HEARTBEAT_FILE}.state}"
+loop_state() {
+  local state="${1:-active}"
+  case "$state" in active|paused) ;; *) state=active ;; esac
+  printf '%s\n' "$state" > "$HEARTBEAT_STATE_FILE" 2>/dev/null || true
+}
 LOG_DIR="${LOG_DIR:-$HOME/.local/state/task-board-loop/logs}"
 mkdir -p "$LOG_DIR"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -929,6 +936,15 @@ if [ "$SELF_TEST" = "1" ]; then
   fails=0
   check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok: $d"; else echo "FAIL: $d"; fails=$((fails+1)); fi; }
   check_not() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "FAIL: $d"; fails=$((fails+1)); else echo "ok: $d"; fi; }
+  # #851: state file writes paused/active for watchdog; invalid defaults to active
+  stest="$(mktemp /tmp/loopstate.XXXXXX)"
+  HEARTBEAT_STATE_FILE="$stest" loop_state paused
+  [ "$(cat "$stest")" = paused ] && echo "ok: loop_state records paused" || { echo "FAIL: loop_state paused"; fails=$((fails+1)); }
+  HEARTBEAT_STATE_FILE="$stest" loop_state active
+  [ "$(cat "$stest")" = active ] && echo "ok: loop_state records active" || { echo "FAIL: loop_state active"; fails=$((fails+1)); }
+  HEARTBEAT_STATE_FILE="$stest" loop_state bogus
+  [ "$(cat "$stest")" = active ] && echo "ok: loop_state rejects invalid value" || { echo "FAIL: loop_state invalid value"; fails=$((fails+1)); }
+  rm -f "$stest"
   check "own lock is same-host" lock_same_host "locked-by:${WORKER_ID}"
   check "hostname-substring lock is same-host" lock_same_host "locked-by:local-${MY_HOST_LOWER}"
   check_not "gha lock is other-host" lock_same_host "locked-by:gha-12345"
@@ -1997,6 +2013,7 @@ do_issue() {
 if [ "$SELF_TEST" != "1" ] && [ "$SIMULATE" != "1" ] && [ "${PROBE_CHAIN:-1}" = "1" ]; then
   apply_probe_chain_order || true
 fi
+loop_state active
 heartbeat "starting (once=$ONCE max=$MAX dry=$DRY)"
 trap 'heartbeat "interrupted, summary: done=$DONE skipped=$SKIPPED blocked=$BLOCKED failed=$FAILED"; exit 130' INT TERM
 sweep_stale_locks || true  # startup reclaim before first claim
@@ -2005,10 +2022,12 @@ while :; do
   heartbeat
   sweep_stale_locks || true  # throttled by SWEEP_INTERVAL
   if human_active; then
+    loop_state paused
     heartbeat "human OpenCode session active, pausing claims"
     sleep "$IDLE_SLEEP"
     continue
   fi
+  loop_state active
   N="$(next_issue || true)"
   if [ -z "$N" ]; then
     heartbeat "no claimable issues, sleeping ${IDLE_SLEEP}s"
