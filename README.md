@@ -118,7 +118,10 @@ partial worktree, and strips recovery labels once the issue completes.
   a partial to `status:done`.
 - Never force-pushes
 - Never removes worktree with uncommitted changes (leaves for manual review)
-- Heartbeat file written every iteration; watchdog kills silent loops > 30min
+- Heartbeat file written every iteration; watchdog kills silent loops > 30min.
+  A sibling `.state` file (`active` or `paused`) lets the watchdog report a
+  human-paused loop separately from a stuck one; a paused loop gets
+  `WATCHDOG_PAUSED_MAX_AGE` (default 86400s) before it is killed.
 - Stale-lock TTL sweep runs at startup and every `SWEEP_INTERVAL` (default 1800s):
   other-host `status:in_progress` locks idle longer than `LOCK_TTL` (default
   172800s = 48h) with no heartbeat-type comment are auto-released back to
