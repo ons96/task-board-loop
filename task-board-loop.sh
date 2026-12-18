@@ -30,7 +30,10 @@
 #   LOCK_LABEL:    locked-by:${WORKER_ID}
 #   Claim:         gh issue edit --add-label status:in_progress --add-label locked-by:WORKER_ID --remove-label status:new
 #   Race check:    pre-read labels (must be status:new + no locked-by:*), edit, sleep 2s, re-read, confirm our LOCK_LABEL
-#   Release:       gh issue edit --remove-label status:in_progress --remove-label locked-by:WORKER_ID --add-label <done|blocked>
+#   Release:       gh issue edit --remove-label status:in_progress --remove-label locked-by:WORKER_ID --add-label <done|blocked|needs-user>
+#   Needs-user:    needs_user/ambiguous_request/destructive_request/auth_required blocks
+#                  queue one ask.py question (with --default) and release to
+#                  status:needs-user (#1546); infra blocks stay status:blocked
 #   Stale TTL:     sweep_stale_locks() frees status:in_progress with no sign of life:
 #                    same-host lock  -> free only if no live pid AND no heartbeat comment within STALE_GRACE
 #                    other-host lock -> free only if neither update nor heartbeat comment within LOCK_TTL (48h)
@@ -356,8 +359,11 @@ SWEEP_INTERVAL="${SWEEP_INTERVAL:-1800}"
 # Terminal labels (filter these out + use for completion)
 DONE_LABEL="${DONE_LABEL:-status:done}"
 BLOCKED_LABEL="${BLOCKED_LABEL:-status:blocked}"
+NEEDS_USER_LABEL="${NEEDS_USER_LABEL:-status:needs-user}"
 IN_PROGRESS_LABEL="${IN_PROGRESS_LABEL:-status:in_progress}"
 BLOCKED_REASON_PREFIX="${BLOCKED_REASON_PREFIX:-blocked_reason:}"
+# #1546: queue one batched ask.py question when a block needs a human decision
+ASK_SCRIPT="${ASK_SCRIPT:-$HOME/CodingProjects/scripts/ask.py}"
 ATTEMPTS_PREFIX="${ATTEMPTS_PREFIX:-attempts:}"
 
 # --- model chain (#841 follow-up): dead-model resilience ---
@@ -471,6 +477,70 @@ set_issue_reason() {
     [ -n "$old" ] && [ "$old" != "$label" ] && [ "$old" != "$(attempts_label "$attempts")" ] && args+=(--remove-label "$old")
   done <<< "$old_labels"
   gh issue edit "$n" -R "$TASK_BOARD_REPO" "${args[@]}" 2>/dev/null
+}
+
+# --- ask.py question queue (#1546) ---
+# Reasons that mean "a human must decide or supply something": they get a batched
+# question (status:needs-user) instead of status:blocked, so the run keeps going
+# and the digest is complete without waiting for go.sh report. Missing checkout
+# and repo-role are infra/operator config, not a decision, so they stay blocked.
+needs_user_reason() {
+  case "${1:-}" in
+    needs_user|ambiguous_request|destructive_request|auth_required) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ask_question N REASON -> add one ask.py entry with a --default (best effort).
+# ask.py dedupes by normalized question text, so a repeated block of the same
+# issue does not stack questions. Falls back to a direct file write is NOT done
+# here: the queue file is ask.py's contract, so a missing python/script is logged.
+ask_question() {
+  local n="$1" reason="$2" title="" q context default
+  title="$(gh issue view "$n" -R "$TASK_BOARD_REPO" --json title --jq '.title' 2>/dev/null || true)"
+  case "$reason" in
+    ambiguous_request)
+      default="pick the smallest reversible change consistent with the issue's Acceptance Criteria and repo conventions; record the assumption in the commit/issue." ;;
+    destructive_request)
+      default="do not perform the irreversible step; do the non-destructive part of the issue, if any, and leave a comment naming the exact command/target that needs a human." ;;
+    auth_required)
+      default="skip the authenticated part; do all work that needs no credential and note the missing credential in the comment." ;;
+    *)
+      default="skip the blocked part; do everything else the issue allows and note the missing input in the comment." ;;
+  esac
+  q="#$n ${title:-task}: decision needed (${reason})"
+  context="reason=${reason}; issue=#$n; worker=${WORKER_ID:-unknown}; issue: https://github.com/${TASK_BOARD_REPO}/issues/${n}. What happened and what was tried is in the issue's blocker comment. Default will be assumed if unanswered."
+  if [ ! -f "$ASK_SCRIPT" ]; then
+    heartbeat "ask.py missing at $ASK_SCRIPT; question for #$n NOT queued (${reason})"
+    return 1
+  fi
+  if python3 "$ASK_SCRIPT" add --q "$q" --context "$context" --source task-board-loop --task "#$n" --default "$default" >/dev/null 2>&1; then
+    heartbeat "queued ask.py question for #$n (${reason})"
+    return 0
+  fi
+  heartbeat "ask.py add failed for #$n (${reason})"
+  return 1
+}
+
+# route_block N REASON: terminal block for a reason. needs-user reasons use
+# status:needs-user (excluded from claimable) + ask_question; everything else
+# stays status:blocked. Caller must own the claim.
+route_block() {
+  local n="$1" reason="$2"
+  if needs_user_reason "$reason"; then
+    if [ "$ASK_QUEUE_STRICT" = "1" ]; then
+      # strict: an unqueued question still parks the issue in status:needs-user
+      ask_question "$n" "$reason" || true
+      unclaim "$n" "$NEEDS_USER_LABEL"
+    else
+      # non-zero from ask_question must not abort the loop under set -e
+      local q_ok=0
+      ask_question "$n" "$reason" || q_ok=$?
+      if [ "$q_ok" = 0 ]; then unclaim "$n" "$NEEDS_USER_LABEL"; else unclaim "$n" "$BLOCKED_LABEL"; fi
+    fi
+  else
+    unclaim "$n" "$BLOCKED_LABEL"
+  fi
 }
 
 # --- release lock + transition to terminal label ---
@@ -633,6 +703,7 @@ claimable_issue() {
     .state == "OPEN" and
     ([.labels[].name] | index("status:new") != null and index($completed) == null and
       index($blocked) == null and index($progress) == null and
+      index("status:needs-user") == null and
       index("retry-exhausted") == null and
       all(.[]; (startswith("locked-by:") | not) and
         # Every blocked-by: prefix blocks, except attempt history. worker and
@@ -1239,6 +1310,62 @@ if [ "$SELF_TEST" = "1" ]; then
   ghmock_seed 212 "status:in_progress" "locked-by:other-worker" "project:no-such-repo"
   check_not "foreign claim refuses missing-checkout block" block_missing_checkout 212 "no-such-repo"
   check "foreign issue untouched by missing-checkout block" test "$(jq -r '.labels | map(.name) | join(",")' "$ghdir/issue-212.json")" = "status:in_progress,locked-by:other-worker,project:no-such-repo"
+  # H: #1546 needs-user / decisive blocks queue one ask.py question with a --default
+  # and release to status:needs-user; infra blocks stay status:blocked with no question.
+  askdir="$(mktemp -d /tmp/askmock.XXXXXX)"
+  cat > "$askdir/ask.py" <<'ASKPY'
+import json, sys
+args = sys.argv[1:]
+assert args[0] == "add", args
+kv = dict(zip(args[1::2], args[2::2]))
+with open(sys.argv[0].rsplit("/", 1)[0] + "/ask.log", "a") as fh:
+    fh.write(json.dumps({"q": kv.get("--q"), "task": kv.get("--task"), "default": kv.get("--default", ""), "source": kv.get("--source", ""), "context": kv.get("--context", "")}, sort_keys=True) + "\n")
+print("qid")
+ASKPY
+  ASK_SCRIPT="$askdir/ask.py"
+  askmock_lines() { [ -f "$askdir/ask.log" ] && wc -l < "$askdir/ask.log" | tr -d ' ' || echo 0; }
+  jq -nc '{title:"Fix the flux capacitor"}' > "$ghdir/issue-220.title"
+  jq -nc '{title:"Ambiguous thing"}' > "$ghdir/issue-221.title"
+  # the offline gh shim serves no --json title: teach it the title lookup the
+  # ask_question helper uses, without recursing into the shim itself
+  gh_orig() { :; }
+  eval "$(declare -f gh | sed '1s/^gh ()/gh_orig ()/')"
+  gh() {
+    if [ "${1:-}" = issue ] && [ "${2:-}" = view ] && [[ " $* " == *" --json title "* ]]; then
+      jq -r '.title' "$ghdir/issue-${3}.title" 2>/dev/null || true; return 0
+    fi
+    gh_orig "$@"
+  }
+  check_not "needs_user_reason rejects infra reason" needs_user_reason repos_unlisted
+  check "needs_user_reason accepts ambiguous_request" needs_user_reason ambiguous_request
+  ghmock_seed 220 "status:in_progress" "$LOCK_LABEL" "project:task-board"
+  check "route_block on ambiguous_request succeeds" route_block 220 ambiguous_request
+  check "ambiguous block -> status:needs-user" ghmock_has 220 "status:needs-user"
+  check_not "ambiguous block not status:blocked" ghmock_has 220 "status:blocked"
+  check_not "ambiguous block releases lock" ghmock_has 220 "$LOCK_LABEL"
+  check_not "needs-user issue is not claimable" claimable_issue "$(ghmock_state 220)" 500
+  check "one ask.py question queued" test "$(askmock_lines)" = 1
+  check "question references the issue" grep -q '"task": "#220"' "$askdir/ask.log"
+  check "question carries a default" grep -q '"default": "pick the smallest reversible' "$askdir/ask.log"
+  check "question source is task-board-loop" grep -q '"source": "task-board-loop"' "$askdir/ask.log"
+  check "question names the issue in q" grep -q 'Fix the flux capacitor: decision needed (ambiguous_request)' "$askdir/ask.log"
+  check "question context names the reason" grep -q 'reason=ambiguous_request' "$askdir/ask.log"
+  ghmock_seed 221 "status:in_progress" "$LOCK_LABEL" "project:task-board"
+  check "route_block on destructive_request succeeds" route_block 221 destructive_request
+  check "destructive block -> status:needs-user" ghmock_has 221 "status:needs-user"
+  check "second question queued" test "$(askmock_lines)" = 2
+  check "destructive default forbids the step" grep -q '"default": "do not perform the irreversible step' "$askdir/ask.log"
+  ghmock_seed 222 "status:in_progress" "$LOCK_LABEL" "project:task-board"
+  check "route_block on missing_checkout succeeds" route_block 222 missing_checkout
+  check "infra block stays status:blocked" ghmock_has 222 "status:blocked"
+  check_not "infra block not status:needs-user" ghmock_has 222 "status:needs-user"
+  check "infra block queues no question" test "$(askmock_lines)" = 2
+  ghmock_seed 223 "status:in_progress" "$LOCK_LABEL" "project:task-board"
+  ASK_SCRIPT="$askdir/does-not-exist.py"
+  check "route_block survives missing ask.py" route_block 223 needs_user
+  check "missing ask.py falls back to status:blocked" ghmock_has 223 "status:blocked"
+  check_not "missing ask.py leaves no lock" ghmock_has 223 "$LOCK_LABEL"
+  ASK_SCRIPT="$askdir/ask.py"
   # G: repo-role guard (#1129) -- backup/scratch repos never receive loop work
   printf '%s\n' \
     'realproj:    {role: project, why: "real work"}' \
@@ -1911,6 +2038,10 @@ do_issue() {
       fi
       if [[ ",$final_labels," == *",$BLOCKED_LABEL,"* ]]; then
         heartbeat "agent marked #$n blocked after partial completion; preserving"
+        if [[ ",$final_labels," == *",$NEEDS_USER_LABEL,"* ]]; then
+          # #1546: agent flagged a human decision; queue the question now
+          ask_question "$n" "needs_user" || true
+        fi
         if owns_claim "$n"; then unclaim "$n" "$BLOCKED_LABEL"; fi
         stop_heartbeat_poster "$n"
         trap - RETURN
@@ -1982,12 +2113,12 @@ do_issue() {
       requeue_claim_blocked "$n"
     fi
   else
-    requeue_claim_blocked "$n"
+    route_block "$n" "$reason"
   fi
   [ "$recovery" = requeue ] && [ "$metadata_ok" = 1 ] || cleanup_worktree "$wt"
   stop_heartbeat_poster "$n"
   trap - RETURN
-  log_session blocked "$n" "$reason"
+  if needs_user_reason "$reason"; then log_session blocked "$n" "needs-user:$reason"; else log_session blocked "$n" "$reason"; fi
   FAILED=$((FAILED+1))
   return 1
 }
